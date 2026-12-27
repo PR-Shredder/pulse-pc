@@ -97,6 +97,10 @@ const SIMPLE: &[(&str, Kind)] = &[
     ("pulse_fps_cap", Kind::Choice(&["0", "60", "30"], 0)),
     ("pulse_stream_timeout", Kind::Num(12.0, 5.0, 30.0)),
     ("clip_fx", Kind::Adv(false)),
+    ("sync_library", Kind::Adv(true)),
+    ("sync_history", Kind::Adv(true)),
+    ("sync_theme", Kind::Adv(true)),
+    ("sync_resume", Kind::Adv(true)),
 ];
 
 /// The accent swatches (index.html .theme-swatch).
@@ -271,14 +275,18 @@ impl App {
             // Settings > Profiles is drawn by app.slint (rows, the form) from app/profiles.rs
             5 => Vec::new(),
             6 => vec![group(
-                "Playlists on your phone and computer",
-                "Makes the playlists the same on both: new songs, removed songs, names and order. The first sync only adds. Songs that are files on one device stay on it.",
+                "Your music on all your devices",
+                "Makes what is switched on here (on both devices) the same on your phone and computer. The first sync only adds; later ones also remove what you removed. Songs that are files on one device stay on it, and so does a background picture.",
                 vec![
-                    Self::buttons("sync_playlists", "Sync playlists", "Pulse open on both, on the same Wi-Fi", &["Sync now"]),
+                    Self::buttons("sync_now", "Sync", "Pulse open on both, on the same Wi-Fi", &["Sync now"]),
                     #[cfg(target_os = "android")]
                     self.code_row(),
                     #[cfg(not(target_os = "android"))]
                     Self::info(&format!("Code for your phone: {}", self.discord_host_code()), "Enter it on your phone in Settings → Sync (not needed if Show on Discord already works from your phone)"),
+                    self.toggle("sync_library", "Library", "Playlists and favorites"),
+                    self.toggle("sync_history", "History and stats", "What you played and how long"),
+                    self.toggle("sync_theme", "Theme", "Colors and look. If both have their own, the device where you press Sync now gives it"),
+                    self.toggle("sync_resume", "Continue listening", "Pick up the queue and the song where you left off on the other device"),
                 ],
             )],
             7 => self.storage_groups(),
@@ -721,7 +729,7 @@ impl App {
     pub(super) fn settings_action(&mut self, id: &str, i: usize) {
         match id {
             "unblock" => self.unblock(i),
-            "sync_playlists" => self.sync_playlists(),
+            "sync_now" => self.sync_now(),
             "import_spotify" => {
                 self.nav(0);
                 self.toast("Paste a Spotify playlist or album link into the search bar");

@@ -1,5 +1,5 @@
-//! Playlist sync between the phone and the computer: both lists become one. With the list as the
-//! last sync left it (`base`), a song or playlist missing on one side was removed there, so it goes
+//! Sync between the phone and the computer: playlists, favorites, history, listening time and theme
+//! of both become one. With everything as the last sync left it (`base`), a song or playlist missing on one side was removed there, so it goes
 //! on the other too; without it (the first sync) nothing is ever removed.
 use crate::js;
 use serde_json::{Value, json};
@@ -27,7 +27,7 @@ fn merge_keys(base: Option<&[String]>, a: &[String], b: &[String]) -> Vec<String
 }
 
 /// `a` (the computer's) and `b` (the phone's) playlists as one list; `key` tells songs apart.
-pub fn merge(base: Option<&[Value]>, a: &[Value], b: &[Value], key: fn(&Value) -> String) -> Vec<Value> {
+pub fn merge(base: Option<&[Value]>, a: &[Value], b: &[Value], key: &dyn Fn(&Value) -> String) -> Vec<Value> {
     // the same playlist made on both sides (same name, no common past) is one playlist
     let mut b = b.to_vec();
     for i in 0..b.len() {
@@ -77,6 +77,91 @@ pub fn merge(base: Option<&[Value]>, a: &[Value], b: &[Value], key: fn(&Value) -
         .collect()
 }
 
+fn played_at(t: &Value) -> f64 {
+    js::num_or_zero(t.get("playedAt"))
+}
+
+/// History, newest first, each song once.
+pub fn sort_history(mut h: Vec<Value>, key: &dyn Fn(&Value) -> String) -> Vec<Value> {
+    h.sort_by(|x, y| played_at(y).total_cmp(&played_at(x)));
+    let mut seen = std::collections::HashSet::new();
+    h.retain(|t| seen.insert(key(t)));
+    h
+}
+
+/// Seconds listened ({"days": {day: {song id: seconds}}, "songs": {song id: the song}}): what each
+/// side added since `base` counts.
+fn merge_listened(base: Option<&Value>, a: &Value, b: &Value) -> Value {
+    let mut out = json!({ "days": {}, "songs": {} });
+    for v in [b, a] {
+        for (id, t) in v["songs"].as_object().into_iter().flatten() {
+            out["songs"][id] = t.clone();
+        }
+        for (day, songs) in v["days"].as_object().into_iter().flatten() {
+            for id in songs.as_object().into_iter().flatten().map(|(id, _)| id) {
+                let at = |v: &Value| v["days"][day][id].as_f64().unwrap_or(0.0);
+                let secs = match base {
+                    Some(o) => (at(a) + at(b) - at(o)).max(0.0),
+                    // the same to the second: one device's backup was restored on the other
+                    None if at(a) == at(b) => at(a),
+                    None => at(a) + at(b),
+                };
+                out["days"][day][id] = json!(secs);
+            }
+        }
+    }
+    out
+}
+
+/// {setting: value or null}: the side that changed it since `base`; when that doesn't tell, `b` if
+/// `b_wins`, else `a`.
+fn merge_theme(base: Option<&Value>, a: &Value, b: &Value, b_wins: bool) -> Value {
+    let mut out = a.clone();
+    for (k, y) in b.as_object().into_iter().flatten() {
+        let x = &a[k];
+        let take = match base.map(|o| &o[k]) {
+            Some(o) if x == o => true,
+            Some(o) if y == o => false,
+            _ => b_wins,
+        };
+        if take {
+            out[k] = y.clone();
+        }
+    }
+    out
+}
+
+/// Two libraries ({"playlists", "favorites", "history", "listened", "theme", "resume"}) as one. A part
+/// only one side sends (switched off on the other, or an older Pulse) is left out.
+pub fn merge_library(base: Option<&Value>, a: &Value, b: &Value, b_theme: bool, key: &dyn Fn(&Value) -> String) -> Value {
+    let mut out = json!({});
+    for part in ["playlists", "favorites", "history", "listened", "theme", "resume"] {
+        let (Some(x), Some(y)) = (a.get(part), b.get(part)) else { continue };
+        let old = base.and_then(|o| o.get(part));
+        // favorites and history: as one playlist each
+        let songs = |key: &dyn Fn(&Value) -> String| {
+            let one = |v: &Value| vec![json!({ "id": part, "tracks": v })];
+            let m = merge(old.map(one).as_deref(), &one(x), &one(y), key);
+            m.first().map(|p| js::list(p.get("tracks")).to_vec()).unwrap_or_default()
+        };
+        out[part] = match part {
+            "playlists" => json!(merge(old.map(|o| js::list(Some(o)).to_vec()).as_deref(), js::list(Some(x)), js::list(Some(y)), key)),
+            "favorites" => json!(songs(key)),
+            // by when it was played too: a song played again isn't the one the other side removed
+            "history" => json!(sort_history(songs(&|t| format!("{}@{}", key(t), played_at(t))), key)),
+            "listened" => merge_listened(old, x, y),
+            // continue listening: whoever played last ("at"), and then got further
+            "resume" => {
+                let n = |v: &Value, k: &str| js::num_or_zero(v.get(k));
+                let newer = n(x, "at").total_cmp(&n(y, "at")).then(n(x, "position").total_cmp(&n(y, "position"))).is_ge();
+                (if newer { x } else { y }).clone()
+            }
+            _ => merge_theme(old, x, y, b_theme),
+        };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,7 +175,7 @@ mod tests {
             .collect()
     }
     fn run(base: Option<&[Value]>, a: &[Value], b: &[Value]) -> Vec<String> {
-        show(&merge(base, a, b, |t| text(t, "id")))
+        show(&merge(base, a, b, &|t| text(t, "id")))
     }
 
     #[test]
@@ -121,6 +206,49 @@ mod tests {
         let base = [pl("1", "Chill", "ab")];
         assert_eq!(run(Some(&base), &[], &[pl("1", "Chill", "abc")]), ["1 Chill: abc"]);
         assert!(run(Some(&base), &[], &base).is_empty());
+    }
+
+    #[test]
+    fn the_whole_library() {
+        let key = |t: &Value| text(t, "id");
+        let lib = |favs: &str, hist: &[(&str, u32)], secs: Value, accent: Value| {
+            json!({
+                "favorites": pl("", "", favs)["tracks"],
+                "history": hist.iter().map(|(id, at)| json!({ "id": id, "playedAt": at })).collect::<Vec<_>>(),
+                "listened": { "days": { "5": secs }, "songs": {} },
+                "theme": { "accent": accent },
+            })
+        };
+        let hist = |v: &Value| js::list(v.get("history")).iter().map(|t| format!("{}{}", text(t, "id"), t["playedAt"])).collect::<Vec<_>>();
+        let a = lib("ab", &[("a", 3), ("b", 1)], json!({ "a": 60.0, "s": 5.0 }), json!("red"));
+        let b = lib("bc", &[("b", 2)], json!({ "a": 30.0, "b": 10.0, "s": 5.0 }), json!(null));
+        let m = merge_library(None, &a, &b, false, &key);
+        assert_eq!(m["favorites"], pl("", "", "abc")["tracks"]);
+        assert_eq!(hist(&m), ["a3", "b2"]);
+        assert_eq!(m["listened"]["days"]["5"], json!({ "a": 90.0, "b": 10.0, "s": 5.0 }));
+        assert_eq!(m["theme"]["accent"], "red");
+        assert_eq!(merge_library(None, &a, &b, true, &key)["theme"]["accent"], json!(null), "the other side's theme");
+
+        // then: a unlikes b, clears its history and listens 20 s; b plays b again and picks blue
+        let mut a2 = m.clone();
+        a2["favorites"] = pl("", "", "ac")["tracks"].clone();
+        a2["history"] = json!([]);
+        a2["listened"]["days"]["5"]["a"] = json!(110.0);
+        let mut b2 = m.clone();
+        b2["history"] = json!([{ "id": "b", "playedAt": 9 }, { "id": "a", "playedAt": 3 }]);
+        b2["listened"]["days"]["6"] = json!({ "b": 7.0 });
+        b2["theme"]["accent"] = json!("blue");
+        let n = merge_library(Some(&m), &a2, &b2, false, &key);
+        assert_eq!(n["favorites"], pl("", "", "ac")["tracks"]);
+        assert_eq!(hist(&n), ["b9"]);
+        assert_eq!(n["listened"]["days"], json!({ "5": { "a": 110.0, "b": 10.0, "s": 5.0 }, "6": { "b": 7.0 } }));
+        assert_eq!(n["theme"]["accent"], "blue");
+        assert_eq!(merge_library(Some(&n), &n, &n, false, &key), n, "nothing changed: nothing changes");
+        let at = |at: u32, pos: u32| json!({ "resume": { "at": at, "position": pos } });
+        assert_eq!(merge_library(None, &at(5, 10), &at(5, 90), false, &key), at(5, 90));
+        assert_eq!(merge_library(None, &at(6, 0), &at(5, 90), false, &key), at(6, 0));
+        // an older Pulse sends playlists only
+        assert_eq!(merge_library(None, &json!({ "playlists": [], "theme": {} }), &json!({ "playlists": [] }), false, &key), json!({ "playlists": [] }));
     }
 
     #[test]

@@ -401,6 +401,8 @@ struct App {
     syncing: bool,
     sync_looking: Arc<std::sync::atomic::AtomicBool>,
     sync_asked_at: f64,
+    /// the song taken over from the other device, and where it goes on
+    resume: Option<(String, f64)>,
     /// Show on Discord, the computer's side (not on Android)
     #[cfg(not(target_os = "android"))]
     host: Option<discord::HostRef>,
@@ -731,6 +733,7 @@ pub fn run(platform: Platform) -> Result<(), String> {
         syncing: false,
         sync_looking: Arc::default(),
         sync_asked_at: 0.0,
+        resume: None,
         #[cfg(not(target_os = "android"))]
         host: None,
         #[cfg(not(target_os = "android"))]
@@ -2733,6 +2736,7 @@ impl App {
         let limit_mb = self.store.number("pulse_cache_limit_mb", 2048.0);
         let timeout = self.stream_timeout();
         let track = t.clone();
+        let from = self.resume.take().filter(|r| r.0 == canonical_id(&t)).map_or(0.0, |r| r.1);
         let downloads = self.downloads.clone();
         self.current_growing = None;
         self.rt.spawn(async move {
@@ -2753,7 +2757,7 @@ impl App {
                         a.current_file = None;
                         a.current_growing = Some((done, growing.clone()));
                         a.engine_file = Some(part.clone());
-                        a.player.load_growing(part, 0.0, growing);
+                        a.player.load_growing(part, from, growing);
                         a.player.play();
                         a.prefetch_next();
                         a.schedule_tick();
@@ -2766,13 +2770,13 @@ impl App {
                             && a.platform
                                 .offload
                                 .as_ref()
-                                .is_some_and(|o| o.play(&path.to_string_lossy(), 0.0, vol));
+                                .is_some_and(|o| o.play(&path.to_string_lossy(), from, vol));
                         if handed {
                             a.loaded = true;
                         } else {
                             a.offloaded = false;
                             a.engine_file = Some(path.clone());
-                            a.player.load(path, 0.0);
+                            a.player.load(path, from);
                             a.player.play();
                         }
                         a.prefetch_next();
@@ -3120,7 +3124,7 @@ impl App {
                 // Android onStop / onStart: the app left the screen or came back
                 "background" => self.set_background(true),
                 "foreground" => self.set_background(false),
-                "sync" => self.sync_playlists(),
+                "sync" => self.sync_now(),
                 s if s.starts_with("focus:") => journal(&format!("audio {s}")),
                 s => {
                     if let Some(t) = s.strip_prefix("seek:").and_then(|t| t.parse::<f64>().ok()) {
