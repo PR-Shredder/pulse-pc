@@ -45,22 +45,20 @@ async fn api(net: &Net, path: &str) -> Result<Value> {
     for force in [false, true] {
         let id = client_id(net, force).await?;
         let sep = if path.contains('?') { '&' } else { '?' };
-        let r = net
+        let req = net
             .client
             .get(format!(
                 "https://api-v2.soundcloud.com{path}{sep}client_id={id}"
             ))
-            .header("User-Agent", DESKTOP_UA)
-            .send()
-            .await?;
-        let status = r.status().as_u16();
+            .header("User-Agent", DESKTOP_UA);
+        let (status, j) = net.json("SoundCloud", req).await?;
         if status == 401 || status == 403 {
             continue; // client_id rotated
         }
-        if !r.status().is_success() {
+        if !(200..300).contains(&status) {
             return Err(format!("SoundCloud {status}").into());
         }
-        return Ok(r.json().await?);
+        return Ok(j);
     }
     Err("SoundCloud refused the request".into())
 }

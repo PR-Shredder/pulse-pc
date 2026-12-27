@@ -95,17 +95,23 @@ async fn innertube(
 ) -> Result<Value> {
     let mut body = body;
     body["context"] = json!({ "client": client });
-    let r = net
+    let req = net
         .client
         .post(format!(
             "https://{host}/youtubei/v1/{endpoint}?prettyPrint=false"
         ))
         .header("User-Agent", ua)
         .header("Origin", format!("https://{host}"))
-        .json(&body)
-        .send()
-        .await?;
-    Ok(r.json().await?)
+        .json(&body);
+    answer(net, req).await
+}
+
+/// YouTube's JSON answer; a refusal without any is an error, not an empty result.
+async fn answer(net: &Net, req: reqwest::RequestBuilder) -> Result<Value> {
+    match net.json("YouTube", req).await? {
+        (status, Value::Null) => Err(format!("YouTube refused the request ({status})").into()),
+        (_, j) => Ok(j),
+    }
 }
 
 /// YouTube video search.
@@ -300,7 +306,7 @@ async fn hls_audio(net: &Net, id: &str) -> Result<Audio> {
         if let Some(v) = &visitor {
             req = req.header("X-Goog-Visitor-Id", v);
         }
-        let j: Value = req.send().await?.json().await?;
+        let j = answer(net, req).await?;
         let Some(master) = j
             .pointer("/streamingData/hlsManifestUrl")
             .and_then(Value::as_str)
@@ -343,17 +349,14 @@ async fn hls_audio(net: &Net, id: &str) -> Result<Audio> {
 /// Fallback: the iOS client's plain audio-only formats (m4a preferred).
 async fn direct_audio(net: &Net, id: &str) -> Result<Audio> {
     let client = json!({ "clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US" });
-    let j: Value = net
+    let req = net
         .client
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
         .header("User-Agent", IOS_UA)
         .header("X-Youtube-Client-Name", "5")
         .header("X-Youtube-Client-Version", "20.10.4")
-        .json(&json!({ "context": { "client": client }, "videoId": id, "contentCheckOk": true, "racyCheckOk": true }))
-        .send()
-        .await?
-        .json()
-        .await?;
+        .json(&json!({ "context": { "client": client }, "videoId": id, "contentCheckOk": true, "racyCheckOk": true }));
+    let j = answer(net, req).await?;
     let formats: Vec<&Value> = js::list(j.pointer("/streamingData/adaptiveFormats"))
         .iter()
         .filter(|f| {
