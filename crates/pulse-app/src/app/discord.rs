@@ -56,6 +56,9 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// Follows the artist in the player while it shows the phone's song.
+pub(super) const ON_PHONE: &str = " · on your phone";
+
 /// While playing, the computer hears from the phone at least this often (it drops the phone's song
 /// after 45 s of silence, e.g. when the phone leaves the Wi-Fi).
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -87,6 +90,8 @@ pub(super) struct Host {
     /// what Discord said when it refused the last status
     pub discord_error: Option<String>,
     pub port_error: Option<String>,
+    /// the web page that opens a song in Pulse is there (else the title links to the song itself)
+    pub open_page: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -166,7 +171,13 @@ fn host_discord(host: HostRef) {
                 })
             }
         };
-        let act = want.map(|np| activity(&np, now_ms() as u64));
+        let page = host.lock().unwrap().open_page;
+        let act = want.map(|mut np| {
+            if let Some(l) = open_link::page_link(&np.link).filter(|_| page) {
+                np.link = l;
+            }
+            activity(&np, now_ms() as u64)
+        });
         if conn.is_none() {
             // nothing to show and nothing shown: no need to be connected
             if act.is_none() || Instant::now() < next_try {
@@ -186,6 +197,7 @@ fn host_discord(host: HostRef) {
                 a["details"] != b["details"]
                     || a["state"] != b["state"]
                     || a["assets"] != b["assets"]
+                    || a["details_url"] != b["details_url"]
                     || a["timestamps"]["start"].as_u64().unwrap_or(0).abs_diff(b["timestamps"]["start"].as_u64().unwrap_or(0)) > 3000
             }
             _ => true,
@@ -206,6 +218,23 @@ fn host_discord(host: HostRef) {
 }
 
 impl App {
+    /// The player shows the phone's song, not one of this computer's.
+    pub(super) fn mirrored(&self) -> bool {
+        #[cfg(not(target_os = "android"))]
+        return self.mirror.is_some();
+        #[cfg(target_os = "android")]
+        false
+    }
+
+    /// Same, and says so: the heart, the seek bar and the title have nothing here to act on (they
+    /// quietly changed this computer's own, hidden song).
+    pub(super) fn on_phone(&self) -> bool {
+        if self.mirrored() {
+            self.toast("This song is playing on your phone");
+        }
+        self.mirrored()
+    }
+
     /// The computer: while nothing plays here and the phone plays, the player (the bar and the now
     /// playing pane) shows the phone's song, its cover and its time, marked "on your phone". Play
     /// starts this computer's own song again, which then takes the player back. True while shown.
@@ -231,7 +260,7 @@ impl App {
             // a new song on the phone (or the first): the player switches to it
             self.ui.set_has_track(true);
             self.ui.set_now_title(np.title.clone().into());
-            let who = if np.artist.is_empty() { "On your phone".to_string() } else { format!("{} · on your phone", np.artist) };
+            let who = if np.artist.is_empty() { "On your phone".to_string() } else { format!("{}{ON_PHONE}", np.artist) };
             self.ui.set_now_artist(who.into());
             self.ui.set_now_favorite(false);
             self.ui.set_busy(false);
@@ -308,6 +337,11 @@ impl App {
             let h = host.clone();
             std::thread::spawn(move || f(h));
         }
+        let (net, h) = (self.net.clone(), host.clone());
+        self.rt.spawn(async move {
+            let there = net.client.get(open_link::PAGE).send().await.is_ok_and(|r| r.status().is_success());
+            h.lock().unwrap().open_page = there;
+        });
         self.host = Some(host);
     }
 
@@ -391,6 +425,7 @@ impl App {
                 title: js::str_or_empty(t.get("title")),
                 artist: js::str_or_empty(t.get("artist")),
                 cover: js::str_or_empty(t.get("thumbnail")),
+                link: share_link(t).unwrap_or_default(),
                 playing: true,
                 position: self.p_position(),
                 duration: self.player.duration().max(js::num_or_zero(t.get("duration"))),
@@ -421,6 +456,7 @@ impl App {
                 title,
                 artist: js::str_or_empty(t.get("artist")),
                 cover: js::str_or_empty(t.get("thumbnail")),
+                link: share_link(t).unwrap_or_default(),
                 playing: true,
                 position: self.p_position(),
                 duration: self.player.duration().max(js::num_or_zero(t.get("duration"))),

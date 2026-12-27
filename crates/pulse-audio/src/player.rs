@@ -467,6 +467,8 @@ fn run(
     let _ = ready.send(Ok(()));
 
     let mut track: Option<Track> = None;
+    // the song is all decoded: what is buffered still plays out (it can be paused or rewound then)
+    let mut eof = false;
     let mut eq = EqChain::new(device_rate);
     let mut eq_settings = EqSettings::default();
     let mut rate = 1.0f64;
@@ -484,13 +486,14 @@ fn run(
     };
     loop {
         let need =
-            track.is_some() && shared.buf.lock().unwrap_or_else(|e| e.into_inner()).len() < target;
+            track.is_some() && !eof && shared.buf.lock().unwrap_or_else(|e| e.into_inner()).len() < target;
         let cmd = if need {
             rx.try_recv()
                 .map_err(|e| matches!(e, mpsc::TryRecvError::Disconnected))
         } else if shared.playing.load(Ordering::Relaxed) {
             // buffered half a second ahead: checking 10 times a second keeps it topped up
-            rx.recv_timeout(Duration::from_millis(100))
+            // (more often in a song's last half second, so its end isn't noticed late)
+            rx.recv_timeout(Duration::from_millis(if eof { 20 } else { 100 }))
                 .map_err(|e| matches!(e, RecvTimeoutError::Disconnected))
         } else {
             // paused, stopped or nothing loaded: sleep until told otherwise (no polling)
@@ -500,6 +503,7 @@ fn run(
             Err(true) => return,
             Err(false) => {}
             Ok(Cmd::Load(path, start, growing)) => {
+                eof = false;
                 shared.playing.store(false, Ordering::Relaxed);
                 if running {
                     if let Some(st) = &output {
@@ -535,6 +539,8 @@ fn run(
                 }
                 continue;
             }
+            // nothing loaded (the song ended, or couldn't be opened): there is nothing to play
+            Ok(Cmd::Play) if track.is_none() => {}
             Ok(Cmd::Play) => {
                 shared.playing.store(true, Ordering::Relaxed);
                 if !running {
@@ -559,32 +565,35 @@ fn run(
                     running = false;
                 }
                 track = None;
+                eof = false;
                 reset(0.0, &shared, &clock);
             }
             Ok(Cmd::Seek(secs)) => {
                 if let Some(t) = &mut track {
                     let to = secs.max(0.0);
-                    let actual = t
-                        .format
-                        .seek(
-                            SeekMode::Accurate,
-                            SeekTo::Time {
-                                time: Time::from(to),
-                                track_id: Some(t.track_id),
-                            },
-                        )
-                        .map(|s| s.actual_ts as f64 / t.rate)
-                        .unwrap_or(to);
-                    t.decoder.reset();
-                    reset(
-                        if (actual - to).abs() < 1.0 {
-                            to
-                        } else {
-                            actual
+                    eof = false;
+                    let moved = t.format.seek(
+                        SeekMode::Accurate,
+                        SeekTo::Time {
+                            time: Time::from(to),
+                            track_id: Some(t.track_id),
                         },
-                        &shared,
-                        &clock,
                     );
+                    let duration = clock.lock().unwrap_or_else(|e| e.into_inner()).duration;
+                    match moved {
+                        Ok(m) => {
+                            let actual = m.actual_ts as f64 / t.rate;
+                            t.decoder.reset();
+                            reset(if (actual - to).abs() < 1.0 { to } else { actual }, &shared, &clock);
+                        }
+                        // dropped at the very end, past the last frame: the song is over
+                        Err(_) if duration > 0.0 && to >= duration - 1.0 => {
+                            reset(duration, &shared, &clock);
+                            eof = true;
+                        }
+                        // it can't jump there: it plays on where it is, with the right time shown
+                        Err(_) => {}
+                    }
                 }
             }
             Ok(Cmd::Device) => {
@@ -645,6 +654,7 @@ fn run(
                             SeekTo::Time { time: Time::from(pos), track_id: Some(t.track_id) },
                         );
                         t.decoder.reset();
+                        eof = false;
                     }
                     rs = Resampler { pos: 0.0, prev: [0.0; 2] };
                 }
@@ -658,32 +668,31 @@ fn run(
                 reconnect = shared.playing.load(Ordering::Relaxed);
             }
         }
-        if !need {
+        if eof
+            && shared.playing.load(Ordering::Relaxed)
+            && shared.buf.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            eof = false;
+            track = None;
+            shared.playing.store(false, Ordering::Relaxed);
+            if running {
+                if let Some(st) = &output {
+                    let _ = st.pause();
+                }
+                running = false;
+            }
+            let _ = events.send(Event::Ended);
+            continue;
+        }
+        // (a command may just have changed what `need` was worked out from)
+        if !need || eof {
             continue;
         }
         let Some(t) = &mut track else { continue };
         let packet = match t.format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                // let the buffer drain, then report the end
-                while !shared
-                    .buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty()
-                    && shared.playing.load(Ordering::Relaxed)
-                {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                track = None;
-                shared.playing.store(false, Ordering::Relaxed);
-                if running {
-                    if let Some(st) = &output {
-                        let _ = st.pause();
-                    }
-                    running = false;
-                }
-                let _ = events.send(Event::Ended);
+                eof = true;
                 continue;
             }
             Err(SymError::ResetRequired) => {
@@ -692,6 +701,7 @@ fn run(
             }
             Err(e) => {
                 track = None;
+                shared.playing.store(false, Ordering::Relaxed);
                 let _ = events.send(Event::Error(e.to_string()));
                 continue;
             }
@@ -704,6 +714,7 @@ fn run(
             Err(SymError::DecodeError(_)) => continue, // a damaged frame: skip it
             Err(e) => {
                 track = None;
+                shared.playing.store(false, Ordering::Relaxed);
                 let _ = events.send(Event::Error(e.to_string()));
                 continue;
             }
@@ -806,6 +817,61 @@ mod tests {
         }
         writer.join().unwrap();
         assert_eq!(frames, 22050);
+    }
+
+    fn wait(events: &Receiver<Event>, what: impl Fn(&Event) -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while let Ok(e) = events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if what(&e) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Pausing in a song's last half second pauses it: it doesn't count as the end (which would
+    /// start the next song), and play carries on to the real end.
+    #[test]
+    fn pausing_near_the_end_is_not_the_end() {
+        let path = std::env::temp_dir().join("pulse-audio-end.wav");
+        wav(&path, 44100);
+        let (p, events) = Player::start().unwrap();
+        p.load(&path, 0.0);
+        p.play();
+        std::thread::sleep(Duration::from_millis(200));
+        p.pause();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(events.try_iter().all(|e| e != Event::Ended));
+        p.seek(0.0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(p.position() < 0.1);
+        p.play();
+        assert!(wait(&events, |e| *e == Event::Ended));
+        assert!(!p.is_playing());
+    }
+
+    /// A file that can't be opened isn't "playing".
+    #[test]
+    fn a_broken_file_does_not_play() {
+        let (p, events) = Player::start().unwrap();
+        p.load(std::env::temp_dir().join("pulse-audio-missing.mp3"), 0.0);
+        p.play();
+        assert!(wait(&events, |e| matches!(e, Event::Error(_))));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!p.is_playing());
+    }
+
+    /// Dropping the knob at the very end finishes the song instead of playing on from the old spot.
+    #[test]
+    fn seeking_to_the_end_ends() {
+        let path = std::env::temp_dir().join("pulse-audio-seek-end.wav");
+        wav(&path, 44100);
+        let (p, events) = Player::start().unwrap();
+        p.load(&path, 0.0);
+        p.seek(10.0);
+        p.play();
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(events.try_iter().any(|e| e == Event::Ended));
     }
 
     #[test]

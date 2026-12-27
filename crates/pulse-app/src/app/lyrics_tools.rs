@@ -41,8 +41,9 @@ impl App {
 
     /// Tap a synced line: play from there.
     pub(super) fn lyric_seek(&mut self, i: usize) {
-        if let Some(l) = self.lyrics.get(i).filter(|l| l.time >= 0.0) {
-            self.player.seek(l.time);
+        let Some(at) = self.lyrics.get(i).map(|l| l.time).filter(|t| *t >= 0.0) else { return };
+        if !self.reload_ended(at, true) {
+            self.player.seek(at);
         }
     }
 

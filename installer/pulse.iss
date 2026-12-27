@@ -44,6 +44,12 @@ Source: "{#SourceDir}\LEGAL.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Pulse"; Filename: "{app}\pulse.exe"
 Name: "{autodesktop}\Pulse"; Filename: "{app}\pulse.exe"; Tasks: desktopicon
 
+[Registry]
+; pulse:// links: a click on the song in Discord opens it in Pulse (app/open_link.rs)
+Root: HKCU; Subkey: "Software\Classes\pulse"; ValueType: string; ValueData: "URL:Pulse"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\pulse"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\pulse\shell\open\command"; ValueType: string; ValueData: """{app}\pulse.exe"" ""%1"""
+
 [Run]
 ; also after a quiet install (Pulse's own updates), so Pulse comes back on its own
 Filename: "{app}\pulse.exe"; Description: "Open Pulse"; Flags: nowait postinstall

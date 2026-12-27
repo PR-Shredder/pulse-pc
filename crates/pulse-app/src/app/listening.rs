@@ -7,7 +7,7 @@ use super::*;
 
 /// The Wrapped page's songs, for play / like / add / menu.
 pub(super) const WRAPPED: i32 = 10;
-const WRAPPED_PAGE: i32 = 9;
+pub(super) const WRAPPED_PAGE: i32 = 9;
 const DAY_MS: f64 = 86_400_000.0;
 
 impl App {
@@ -24,13 +24,12 @@ impl App {
             self.listen.1 += now.duration_since(self.listen.0).as_secs_f64().min(2.0);
         }
         self.listen.0 = now;
-        // shortcut: up to 30 s of listening is lost if Pulse is closed; save on exit if that matters
         if self.listen.1 >= 30.0 {
             self.save_listening();
         }
     }
 
-    fn save_listening(&mut self) {
+    pub(super) fn save_listening(&mut self) {
         let secs = std::mem::take(&mut self.listen.1);
         let id = self.listen.2.clone();
         if id.is_empty() || secs < 1.0 {
@@ -43,7 +42,8 @@ impl App {
         }
         let before = all["days"][&day][&id].as_f64().unwrap_or(0.0);
         all["days"][&day][&id] = json!((before + secs).round());
-        if let Some(t) = self.current.as_ref().filter(|t| canonical_id(t) == id) {
+        // the song may have moved on already: then it is in the history
+        if let Some(t) = self.current.iter().chain(&self.store.list(HISTORY)).find(|t| canonical_id(t) == id) {
             all["songs"][&id] = t.clone();
         }
         self.store.set_json(LISTENED, &all);
@@ -112,6 +112,11 @@ impl App {
     /// Settings → About → Pulse Wrapped: this year's listening.
     pub(super) fn open_wrapped(&mut self) {
         self.save_listening();
+        self.nav(WRAPPED_PAGE);
+    }
+
+    /// (again when covers arrive)
+    pub(super) fn refresh_wrapped(&mut self) {
         let today = (now_ms() / DAY_MS).floor();
         let year = year_of_day(today as i64);
         let (total, songs) = self.listened(first_day_of(year) as f64, today);
@@ -154,7 +159,6 @@ impl App {
         self.wrapped = top.iter().map(|(t, _)| t.clone()).collect();
         let rows = self.timed_rows(&top);
         self.ui.set_wrapped_songs(rows);
-        self.nav(WRAPPED_PAGE);
     }
 }
 

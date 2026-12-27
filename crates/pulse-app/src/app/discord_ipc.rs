@@ -155,6 +155,10 @@ pub fn activity(np: &pulse_core::presence::NowPlaying, now_ms: u64) -> Value {
         "details": field(&np.title),
         "state": field(&if np.artist.is_empty() { "Pulse".to_string() } else { np.artist.clone() }),
     });
+    // a click on the title (Discord takes web links of up to 256 characters)
+    if np.link.starts_with("https://") && np.link.len() <= 256 {
+        a["details_url"] = json!(np.link);
+    }
     if np.duration > 0.0 {
         let start = now_ms.saturating_sub((np.position.max(0.0) * 1000.0) as u64);
         a["timestamps"] = json!({ "start": start, "end": start + (np.duration * 1000.0) as u64 });
@@ -188,6 +192,7 @@ mod tests {
             title: "Numb".into(),
             artist: "Linkin Park".into(),
             cover: "https://i.ytimg.com/vi/x/hqdefault.jpg".into(),
+            link: "https://music.youtube.com/watch?v=kXYiU_JCYtU".into(),
             playing: true,
             position: 30.0,
             duration: 187.0,
@@ -196,6 +201,7 @@ mod tests {
         let a = activity(&np, 100_000);
         assert_eq!(a["type"], 2);
         assert_eq!(a["details"], "Numb");
+        assert_eq!(a["details_url"], np.link);
         assert_eq!(a["timestamps"]["start"], 70_000);
         assert_eq!(a["timestamps"]["end"], 257_000);
         assert_eq!(a["assets"]["large_image"], np.cover);

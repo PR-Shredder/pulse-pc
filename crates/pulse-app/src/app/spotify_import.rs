@@ -17,19 +17,22 @@ impl App {
         self.results.clear();
         self.refresh_lists();
         self.ui.set_status("Reading the Spotify playlist…".into());
+        // an ordinary search still under way doesn't answer over this
+        self.search_token += 1;
+        let token = self.search_token;
         let net = self.net.clone();
         self.rt.spawn(async move {
             let (name, songs) = match spotify::songs(&net, kind, &id).await {
                 Ok(v) => v,
                 Err(e) => {
                     let msg = format!("Couldn't read the Spotify playlist: {e}");
-                    later(move |a| a.ui.set_status(msg.into()));
+                    later(move |a| a.say_result(&msg));
                     return;
                 }
             };
             let total = songs.len();
             if total == 0 {
-                later(|a| a.ui.set_status("That Spotify playlist is empty".into()));
+                later(|a| a.say_result("That Spotify playlist is empty"));
                 return;
             }
             // look the songs up a few at a time, keeping Spotify's order
@@ -47,7 +50,7 @@ impl App {
                 }
                 let msg = format!("Finding the songs on YouTube Music… {done} of {total}");
                 later(move |a| {
-                    if a.ui.get_page() == 6 {
+                    if a.ui.get_page() == 6 && a.search_token == token {
                         a.ui.set_status(msg.clone().into());
                     }
                 });
@@ -60,7 +63,7 @@ impl App {
 
     fn finish_spotify_import(&mut self, name: &str, tracks: Vec<Value>, total: usize) {
         if tracks.is_empty() {
-            self.ui.set_status("None of the songs were found on YouTube Music".into());
+            self.say_result("None of the songs were found on YouTube Music");
             return;
         }
         let n = tracks.len();

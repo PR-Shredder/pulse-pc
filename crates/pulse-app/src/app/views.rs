@@ -19,6 +19,9 @@ const ARTIST_PAGE: i32 = 8;
 impl App {
     /// The player bar's title: the playing song's page.
     pub(super) fn open_song_page(&mut self) {
+        if self.on_phone() {
+            return;
+        }
         let Some(t) = self.current.clone() else { return };
         let album = js::str_or_empty(t.get("album"));
         let (list, from) = if !album.is_empty() {
@@ -27,7 +30,6 @@ impl App {
         } else {
             (self.queue.clone(), "Playing from your queue".to_string())
         };
-        self.view_is_queue = album.is_empty();
         self.view = list;
         let rows = self.rows(&self.view.clone());
         self.ui.set_view(rows);
@@ -90,6 +92,7 @@ impl App {
                 let rows = self.rows(&self.artist_view.clone());
                 self.ui.set_artist_rows(rows);
             }
+            listening::WRAPPED_PAGE => self.refresh_wrapped(),
             _ => {}
         }
     }

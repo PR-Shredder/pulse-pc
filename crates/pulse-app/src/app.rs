@@ -35,6 +35,8 @@ mod add_to_playlist;
 #[cfg(not(target_os = "android"))]
 mod discord_ipc;
 mod lyrics_tools;
+#[cfg(not(target_os = "android"))]
+mod open_link;
 mod updates;
 mod profiles;
 mod settings;
@@ -318,7 +320,6 @@ struct App {
     local_view: Vec<Value>,
     /// the song page's or the artist page's songs (views.rs), and whether they are the queue
     view: Vec<Value>,
-    view_is_queue: bool,
     artist_view: Vec<Value>,
     local_filter: String,
     on_repeat: Vec<Value>,
@@ -380,6 +381,10 @@ struct App {
     offload_refused: bool,
     /// songs in a row that couldn't be played (after three, playback stops)
     fail_streak: u32,
+    /// the search whose answer is waited for (an older one that answers late is dropped)
+    search_token: u32,
+    /// covers arrived: the lists are drawn again at the next tick, once for all of them
+    covers_new: bool,
     /// songs downloading now, by cache name: playing one and fetching the next ahead share them
     downloads: Downloads,
     /// the playing song while it still downloads: its finished file, once it has all come in
@@ -611,6 +616,12 @@ fn journal_tail(n: usize) -> String {
 
 pub fn run(platform: Platform) -> Result<(), String> {
     let _ = std::fs::create_dir_all(&platform.data_dir);
+    #[cfg(not(target_os = "android"))]
+    open_link::keep(&platform.data_dir);
+    #[cfg(not(target_os = "android"))]
+    if already_open(&platform.data_dir) {
+        return Ok(());
+    }
     let _ = JOURNAL_DIR.set(platform.data_dir.clone());
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -660,7 +671,6 @@ pub fn run(platform: Platform) -> Result<(), String> {
         local: Vec::new(),
         local_view: Vec::new(),
         view: Vec::new(),
-        view_is_queue: false,
         artist_view: Vec::new(),
         local_filter: String::new(),
         on_repeat: Vec::new(),
@@ -705,6 +715,8 @@ pub fn run(platform: Platform) -> Result<(), String> {
         eq_flat: true,
         offload_refused: false,
         fail_streak: 0,
+        search_token: 0,
+        covers_new: false,
         downloads: Arc::default(),
         current_growing: None,
         update: updates::State::default(),
@@ -760,12 +772,41 @@ pub fn run(platform: Platform) -> Result<(), String> {
     r
 }
 
+/// Pulse is open already: that window comes to the front and this start ends. Two at once wrote over
+/// each other's library (a playlist made in one was gone when the other saved).
+#[cfg(not(target_os = "android"))]
+fn already_open(data_dir: &Path) -> bool {
+    let Ok(lock) = std::fs::File::create(data_dir.join("pulse.lock")) else { return false };
+    if !matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        // held until the process ends
+        std::mem::forget(lock);
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+        let title: Vec<u16> = "Pulse\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated title; the handle is checked before use
+        unsafe {
+            let w = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !w.is_null() {
+                if IsIconic(w) != 0 {
+                    ShowWindow(w, SW_RESTORE);
+                }
+                SetForegroundWindow(w);
+            }
+        }
+    }
+    true
+}
+
 /// Closing the window ends Pulse at once: save, then end the process. (Leaving the event loop and
 /// returning from main left pulse.exe running in the background on some PCs.)
 #[cfg(not(target_os = "android"))]
 fn close_now() {
     with(|a| {
         a.player.pause();
+        a.save_listening();
         a.save_queue();
         let _ = a.store.save();
     });
@@ -1029,7 +1070,7 @@ fn wire(ui: &AppWindow) {
         with(App::open_song_page);
     });
     ui.on_open_artist_page(|name| {
-        with(|a| a.open_artist_page(&name));
+        with(|a| a.open_artist_page(name.trim_end_matches(discord::ON_PHONE)));
     });
     ui.on_search_artist(|| {
         with(App::search_artist);
@@ -1131,6 +1172,9 @@ fn wire(ui: &AppWindow) {
     });
     ui.on_seek(|s| {
         with(|a| {
+            if a.on_phone() {
+                return;
+            }
             // a song that ended: load it again at the spot
             if !a.reload_ended(f64::from(s), false) {
                 a.player.seek(f64::from(s));
@@ -1139,6 +1183,9 @@ fn wire(ui: &AppWindow) {
     });
     ui.on_toggle_favorite(|| {
         with(|a| {
+            if a.on_phone() {
+                return;
+            }
             if let Some(t) = a.current.clone() {
                 a.toggle_favorite_of(&t);
             }
@@ -1438,7 +1485,7 @@ impl App {
 
     fn toast(&self, msg: &str) {
         self.ui.set_status(msg.into());
-        if self.ui.get_page() == 6 || msg.is_empty() {
+        if msg.is_empty() {
             return;
         }
         // the toast goes after a few seconds, unless something else replaced it
@@ -1451,6 +1498,15 @@ impl App {
                 ui.set_status(SharedString::new());
             }
         });
+    }
+
+    /// What a search or an import came to: it stays on the results page, elsewhere it passes.
+    fn say_result(&self, msg: &str) {
+        if self.ui.get_page() == 6 {
+            self.ui.set_status(msg.into());
+        } else {
+            self.toast(msg);
+        }
     }
 
     fn nav(&mut self, page: i32) {
@@ -1756,19 +1812,14 @@ impl App {
         if id == self.store.profile {
             return;
         }
+        self.save_listening();
         self.save_queue();
-        self.player.stop();
-        self.token += 1;
         self.store.profile = id.clone();
         self.prof_draft = None;
         self.ui.set_prof_edit(-1);
         self.ui.set_prof_confirm(-1);
         self.store.set(pulse_core::profiles::ACTIVE, id);
         self.persist();
-        self.current = None;
-        self.queue.clear();
-        self.index = None;
-        self.ui.set_has_track(false);
         self.restore_settings();
         self.apply_prefs();
         self.apply_theme();
@@ -1805,6 +1856,19 @@ impl App {
     }
 
     fn restore_settings(&mut self) {
+        // another profile or a restored backup: the song, queue and open playlist were the old one's
+        self.player.stop();
+        self.token += 1;
+        (self.loaded, self.ended) = (false, false);
+        (self.current, self.index, self.playlist) = (None, None, None);
+        (self.current_file, self.engine_file, self.current_growing) = (None, None, None);
+        self.lyrics.clear();
+        self.ui.set_lyrics(ModelRc::default());
+        self.ui.set_busy(false);
+        self.ui.set_has_track(false);
+        if self.ui.get_page() == 5 {
+            self.ui.set_page(0);
+        }
         let v = self.store.number("pulse_vol", -1.0);
         // saved before the cubed curve (pulse_volume was the loudness itself): keep it as loud as it was
         let v = if v < 0.0 { self.store.number("pulse_volume", 0.85).clamp(0.0, 1.0).cbrt() } else { v };
@@ -1944,6 +2008,8 @@ impl App {
             m if m < 0 => Sleep::EndOfTrack,
             m => Sleep::At(Instant::now() + Duration::from_secs(m as u64 * 60)),
         };
+        // changed during the fade-out: back to full volume
+        self.apply_volume();
         self.ui.set_sleep_label(match minutes {
             0 => "Off".into(),
             m if m < 0 => "End of track".into(),
@@ -1968,6 +2034,8 @@ impl App {
                 .unwrap_or_default(),
             views::VIEW => self.view.clone(),
             views::ARTIST_VIEW => self.artist_view.clone(),
+            // (the phone's song shown in the player isn't one of this computer's)
+            views::NOW if self.mirrored() => Vec::new(),
             views::NOW => self.current.clone().into_iter().collect(),
             listening::WRAPPED => self.wrapped.clone(),
             RECENTS => self.recents.clone(),
@@ -2198,7 +2266,7 @@ impl App {
                                 tint,
                             ),
                         );
-                        a.refresh_rows();
+                        a.covers_new = true;
                         if a.current
                             .as_ref()
                             .is_some_and(|t| js::str_or_empty(t.get("thumbnail")) == url)
@@ -2231,6 +2299,8 @@ impl App {
         self.results.clear();
         self.refresh_lists();
         self.ui.set_status("Searching…".into());
+        self.search_token += 1;
+        let token = self.search_token;
         let net = self.net.clone();
         self.rt.spawn(async move {
             let r: pulse_net::Result<Vec<Value>> = async {
@@ -2245,7 +2315,7 @@ impl App {
                     }
                     if let Some(id) = pulse_net::youtube::video_id(&q) {
                         let a = pulse_net::youtube::audio(&net, &id).await?;
-                        let e = Entry { id: id.clone(), title: a.title, uploader: a.artist, duration: a.duration, webpage_url: format!("https://www.youtube.com/watch?v={id}"), ..Default::default() };
+                        let e = Entry { id: id.clone(), title: a.title, uploader: a.artist, duration: a.duration, webpage_url: format!("https://www.youtube.com/watch?v={id}"), thumbnails: vec![pulse_net::Thumbnail { url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"), width: None, height: None }], ..Default::default() };
                         return Ok(vec![entry_track(&e, "youtube")]);
                     }
                 }
@@ -2256,13 +2326,21 @@ impl App {
                 })
             }
             .await;
-            later(move |a| match r {
-                Ok(list) => {
-                    a.ui.set_status(if list.is_empty() { "Nothing found".into() } else { SharedString::new() });
-                    a.results = list;
-                    a.refresh_lists();
+            later(move |a| {
+                if a.search_token != token {
+                    return;
                 }
-                Err(e) => a.ui.set_status(format!("Search failed: {e}").into()),
+                let said = match r {
+                    Ok(list) => {
+                        a.results = list;
+                        a.refresh_lists();
+                        if a.results.is_empty() { "Nothing found".to_string() } else { String::new() }
+                    }
+                    Err(e) => format!("Search failed: {e}"),
+                };
+                if a.ui.get_page() == 6 {
+                    a.ui.set_status(said.into());
+                }
             });
         });
     }
@@ -2338,7 +2416,8 @@ impl App {
         let Some(track) = self.list(list).get(i).cloned() else {
             return;
         };
-        let removable = matches!(list, FAVS | HIST | QUEUE | PLAYLIST);
+        // (the playing song can't leave the queue)
+        let removable = matches!(list, FAVS | HIST | PLAYLIST) || (list == QUEUE && Some(i) != self.index);
         let mut items: Vec<SharedString> = vec!["Play next".into(), "Add to queue".into(), "Add to playlist".into(), "Share".into()];
         if removable {
             items.push(
@@ -2409,7 +2488,7 @@ impl App {
                     self.queue.push(track);
                     self.after_queue_change("Added to queue");
                 }
-                "Add to playlist" => self.open_add_menu(list, index),
+                "Add to playlist" => self.open_add_for(track),
                 "Share" => self.share_track(&track),
                 s if s.starts_with("Remove from") => self.remove_from(list, index, &track),
                 "Block song" | "Unblock song" => self.toggle_block_song(&track),
@@ -2553,7 +2632,7 @@ impl App {
     // ---------- queue and playback ----------
 
     fn play_from(&mut self, list: i32, i: usize) {
-        if list == QUEUE || (list == views::VIEW && self.view_is_queue) {
+        if list == QUEUE || (list == views::VIEW && self.view == self.queue) {
             self.play_index(i);
             return;
         }
@@ -2570,7 +2649,9 @@ impl App {
     }
 
     fn save_queue(&mut self) {
-        let q = json!({ "queue": self.queue.iter().take(500).collect::<Vec<_>>(), "index": self.index });
+        // 500 songs at most, always with the playing one
+        let from = self.index.map_or(0, |i| if i < 500 { 0 } else { i - 250 });
+        let q = json!({ "queue": self.queue.iter().skip(from).take(500).collect::<Vec<_>>(), "index": self.index.map(|i| i - from) });
         self.store.set_json("pulse_queue_state", &q);
     }
 
@@ -2781,45 +2862,22 @@ impl App {
 
     /// `user`: the next button (repeat-one only holds for songs that end on their own).
     fn next(&mut self, user: bool) {
-        // app.js: blocked artists and songs are skipped when the queue moves on
-        let blocks = self.blocks();
-        let start = self.index;
-        for _ in 0..self.queue.len().max(1) {
-            self.next_once(user);
-            let Some(i) = self.index else { return };
-            let blocked = self
-                .queue
-                .get(i)
-                .is_some_and(|t| pulse_core::library_pages::is_track_blocked(&blocks, t));
-            if !blocked || self.index == start {
-                return;
-            }
-        }
-    }
-
-    fn next_once(&mut self, user: bool) {
-        let n = self.queue.len();
-        let Some(i) = self.index else { return };
-        if n == 0 {
-            return;
-        }
+        let Some(i) = self.index.filter(|_| !self.queue.is_empty()) else { return };
         if !user && self.repeat == Repeat::One {
             self.repeat_current();
             return;
         }
-        let next = if self.shuffle && n > 1 {
-            let mut j = self.random(n - 1);
-            if j >= i {
-                j += 1;
-            }
-            Some(j)
-        } else if i + 1 < n {
-            Some(i + 1)
-        } else if self.repeat != Repeat::Off || user {
-            // the next button on the last song starts the list again
-            Some(0)
+        // app.js: blocked artists and songs are skipped when the queue moves on
+        let blocks = self.blocks();
+        let open: Vec<usize> = (0..self.queue.len())
+            .filter(|&j| !pulse_core::library_pages::is_track_blocked(&blocks, &self.queue[j]))
+            .collect();
+        let others: Vec<usize> = open.iter().copied().filter(|&j| j != i).collect();
+        let next = if self.shuffle && !others.is_empty() {
+            Some(others[self.random(others.len())])
         } else {
-            None
+            // the next button on the last song starts the list again
+            next_in_order(&open, i, self.repeat != Repeat::Off || user)
         };
         match next {
             Some(j) => self.play_index(j),
@@ -2892,7 +2950,6 @@ impl App {
 
     /// The next song in the queue starts downloading now, so it begins at once when its turn comes.
     fn prefetch_next(&mut self) {
-        self.fail_streak = 0;
         let Some(i) = self.index else { return };
         if self.shuffle || self.queue.is_empty() {
             return;
@@ -3112,6 +3169,20 @@ impl App {
     fn tick(&mut self) {
         self.schedule_tick();
         self.count_listening();
+        if self.covers_new && !self.background {
+            self.covers_new = false;
+            self.refresh_rows();
+            if self.ui.get_add_open() {
+                self.refresh_add_rows();
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        self.open_kept_link();
+        // Windows can maximize or restore the window itself (snapping, Win + arrows)
+        #[cfg(not(target_os = "android"))]
+        if self.ui.get_is_max() != self.ui.window().is_maximized() {
+            self.ui.set_is_max(self.ui.window().is_maximized());
+        }
         if let Some((done, g)) = &self.current_growing
             && g.done.load(std::sync::atomic::Ordering::Acquire)
         {
@@ -3126,6 +3197,7 @@ impl App {
             match ev {
                 Event::Loaded { duration } => {
                     self.loaded = true;
+                    self.fail_streak = 0;
                     if duration > 0.0 {
                         self.ui.set_duration(duration as f32);
                         self.ui.set_duration_text(clock_text(duration).into());
@@ -3142,6 +3214,8 @@ impl App {
                 }
                 Event::Error(e) => {
                     self.ui.set_busy(false);
+                    // the engine let go of it: play starts it afresh
+                    self.loaded = false;
                     self.song_failed(&format!("Playback stopped: {e}"));
                 }
             }
@@ -3166,6 +3240,8 @@ impl App {
         // a computer: while nothing plays here, the player shows what the phone plays
         #[cfg(not(target_os = "android"))]
         if self.mirror_phone(playing) {
+            // Discord hears that this computer's song stopped, and shows the phone's
+            self.discord_update(false);
             return;
         }
         if !self.loaded {
@@ -3226,17 +3302,14 @@ impl App {
                         a.apply_theme();
                         a.load_background();
                         a.refresh_all();
-                        a.ui.set_status(
-                            format!(
-                                "Restored {}, {} and {}",
-                                plural(c.playlists, "playlist"),
-                                plural(c.favorites, "favorite"),
-                                plural(c.history, "history song")
-                            )
-                            .into(),
-                        );
+                        a.toast(&format!(
+                            "Restored {}, {} and {}",
+                            plural(c.playlists, "playlist"),
+                            plural(c.favorites, "favorite"),
+                            plural(c.history, "history song")
+                        ));
                     }
-                    Err(e) => a.ui.set_status(e.into()),
+                    Err(e) => a.toast(&e),
                 },
             );
         }));
@@ -3247,27 +3320,29 @@ impl App {
         let b = self.store.make_backup("", APP_VERSION, &when);
         let name = pulse_core::backup::file_name(&format!("pulse-backup-{}", &when[..10]), "json");
         match (self.platform.save_file)(&name, js::stringify(&b).as_bytes()) {
-            Ok(where_) => self.ui.set_status(format!("Saved {where_}").into()),
-            Err(e) => self
-                .ui
-                .set_status(format!("Couldn't save the backup: {e}").into()),
+            Ok(where_) => self.toast(&format!("Saved {where_}")),
+            Err(e) => self.toast(&format!("Couldn't save the backup: {e}")),
         }
     }
 
     /// Empties the app's own song cache (never the person's music files).
     fn clear_cache(&mut self) {
         let dir = self.platform.data_dir.join("cache");
+        // the playing song and downloads under way stay
+        let mut keep: Vec<PathBuf> = [&self.engine_file, &self.current_file].into_iter().flatten().cloned().collect();
+        for (part, done, _) in self.downloads.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            keep.extend([part.clone(), done.clone()]);
+        }
         let mut n = 0;
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                if e.path().is_file() && std::fs::remove_file(e.path()).is_ok() {
+                if !keep.contains(&e.path()) && e.path().is_file() && std::fs::remove_file(e.path()).is_ok() {
                     n += 1;
                 }
             }
         }
         self.refresh_settings();
-        self.ui
-            .set_status(format!("Removed {} from the cache", plural(n, "song")).into());
+        self.toast(&format!("Removed {} from the cache", plural(n, "song")));
     }
 }
 
@@ -3281,6 +3356,11 @@ fn cache_stats(dir: &Path) -> (usize, u64) {
                 .fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
         })
         .unwrap_or((0, 0))
+}
+
+/// The song after `i` among the playable ones; `wrap`: after the last comes the first.
+fn next_in_order(open: &[usize], i: usize, wrap: bool) -> Option<usize> {
+    open.iter().copied().find(|&j| j > i).or_else(|| open.first().copied().filter(|_| wrap))
 }
 
 fn regex_list_id(u: &str) -> Option<String> {
@@ -3557,6 +3637,15 @@ async fn fetch_thumb(net: &Net, url: &str, size: u32) -> Option<(u32, u32, Vec<u
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn next_skips_blocked_songs() {
+        // songs 1 and 3 of 0..=3 are blocked
+        assert_eq!(super::next_in_order(&[0, 2], 0, false), Some(2));
+        assert_eq!(super::next_in_order(&[0, 2], 2, false), None);
+        assert_eq!(super::next_in_order(&[0, 2], 2, true), Some(0));
+        assert_eq!(super::next_in_order(&[], 0, true), None);
+    }
 
     #[test]
     fn share_links() {

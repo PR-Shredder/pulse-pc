@@ -7,9 +7,12 @@ use crate::AddRow;
 
 impl App {
     pub(super) fn open_add_menu(&mut self, list: i32, i: usize) {
-        let Some(track) = self.list(list).get(i).cloned() else {
-            return;
-        };
+        if let Some(track) = self.list(list).get(i).cloned() {
+            self.open_add_for(track);
+        }
+    }
+
+    pub(super) fn open_add_for(&mut self, track: Value) {
         self.ui.set_add_title(js::str_or_empty(track.get("title")).into());
         self.ui.set_add_artist(js::str_or_empty(track.get("artist")).into());
         let art = self.art(&js::str_or_empty(track.get("thumbnail")));

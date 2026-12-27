@@ -22,8 +22,22 @@ impl Store {
     pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let raw = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(raw) => {
+                    // a good copy of each start, for when the file gets damaged
+                    let _ = std::fs::copy(&path, path.with_extension("bak"));
+                    raw
+                }
+                // damaged (the PC lost power while it was written): the last good copy, or a fresh
+                // start; the damaged file is kept. Without this Pulse couldn't open at all
+                Err(_) => {
+                    std::fs::rename(&path, path.with_extension("damaged"))?;
+                    std::fs::read_to_string(path.with_extension("bak"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or_default()
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => IndexMap::new(),
             Err(e) => return Err(e),
         };
@@ -170,6 +184,18 @@ mod tests {
             std::env::temp_dir().join(format!("pulse-store-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn a_damaged_file_falls_back_to_the_last_good_copy() {
+        let p = tmp("damaged");
+        let mut s = Store::open(&p).unwrap();
+        s.set("pulse_vol", "0.5");
+        s.save().unwrap();
+        Store::open(&p).unwrap();
+        std::fs::write(&p, "\0\0\0").unwrap();
+        assert_eq!(Store::open(&p).unwrap().get("pulse_vol"), Some("0.5"));
+        assert!(p.with_extension("damaged").exists());
     }
 
     #[test]

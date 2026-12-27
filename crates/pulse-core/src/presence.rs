@@ -23,6 +23,9 @@ pub struct NowPlaying {
     pub artist: String,
     /// an https cover image, or ""
     pub cover: String,
+    /// where the song can be opened (YouTube Music, YouTube, SoundCloud), or ""
+    #[serde(default)]
+    pub link: String,
     pub playing: bool,
     /// seconds into the song, and its length (0 when unknown)
     pub position: f64,
