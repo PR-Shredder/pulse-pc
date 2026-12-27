@@ -270,15 +270,17 @@ impl App {
             ],
             // Settings > Profiles is drawn by app.slint (rows, the form) from app/profiles.rs
             5 => Vec::new(),
-            6 => vec![group("Your music on all your devices", "Link your phone and computer: playlists, favorites and history follow you.", vec![
-                Self::buttons("sync_code", "Show a code", "Scan it with Pulse on another device", &["Show a code"])
-                    .disabled(true)
-                    .note("Not in this version yet: linking needs Pulse's sync server. To move your library, back it up on one device and restore it on the other (Storage)."),
-                Self::info("Library", "Playlists and favorites"),
-                Self::info("History and stats", "What you played"),
-                Self::info("Theme", "Colors and look"),
-                Self::info("Continue listening", "Pick up where you left off on the other device"),
-            ])],
+            6 => vec![group(
+                "Playlists on your phone and computer",
+                "Makes the playlists the same on both: new songs, removed songs, names and order. The first sync only adds. Songs that are files on one device stay on it.",
+                vec![
+                    Self::buttons("sync_playlists", "Sync playlists", "Pulse open on both, on the same Wi-Fi", &["Sync now"]),
+                    #[cfg(target_os = "android")]
+                    self.code_row(),
+                    #[cfg(not(target_os = "android"))]
+                    Self::info(&format!("Code for your phone: {}", self.discord_host_code()), "Enter it on your phone in Settings → Sync (not needed if Show on Discord already works from your phone)"),
+                ],
+            )],
             7 => self.storage_groups(),
             8 => vec![
                 group("Performance tuning", "", vec![
@@ -633,6 +635,14 @@ impl App {
 
     /// Settings > Integrations > Show on Discord: on a computer, the switch and the code for the
     /// phone; on the phone, the switch and the field for that code.
+    /// The computer's code, typed in on the phone (Show on Discord and Sync use the same one).
+    #[cfg(target_os = "android")]
+    fn code_row(&self) -> Row {
+        let mut code = Row::new("pulse_discord_code", 8, "Code", "The 6 digits in Pulse on your computer: Settings → Sync").options(&["123456"]);
+        code.0.text = self.store.get("pulse_discord_code").unwrap_or("").into();
+        code
+    }
+
     fn discord_group(&self) -> Group {
         // on a computer it's the "discord" switch (on unless switched off); on the phone, off until switched on
         #[cfg(not(target_os = "android"))]
@@ -669,8 +679,7 @@ impl App {
         );
         #[cfg(target_os = "android")]
         {
-            let mut code = Row::new("pulse_discord_code", 8, "Code", "The 6 digits in Pulse on your computer: Settings → Integrations → Show on Discord").options(&["123456"]);
-            code.0.text = self.store.get("pulse_discord_code").unwrap_or("").into();
+            let code = self.code_row();
             let mut pc = Row::new(
                 "pulse_discord_pc",
                 8,
@@ -712,6 +721,7 @@ impl App {
     pub(super) fn settings_action(&mut self, id: &str, i: usize) {
         match id {
             "unblock" => self.unblock(i),
+            "sync_playlists" => self.sync_playlists(),
             "import_spotify" => {
                 self.nav(0);
                 self.toast("Paste a Spotify playlist or album link into the search bar");

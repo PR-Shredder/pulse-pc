@@ -68,7 +68,7 @@ pub(super) struct Link {
     sock: Option<UdpSocket>,
     sent: Option<(String, bool)>,
     sent_at: Option<Instant>,
-    bridge: Option<SocketAddr>,
+    pub bridge: Option<SocketAddr>,
     pub computer: String,
     pub heard_at: Option<Instant>,
     /// why the last packet couldn't be sent (shown in the row)
@@ -122,12 +122,25 @@ fn host_listen(host: HostRef) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "this computer".into());
     let mut buf = [0u8; 4096];
+    let mut synced = None;
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
         let (code, on) = {
             let h = host.lock().unwrap();
             (h.code.clone(), h.on)
         };
+        // the phone is ready to sync playlists (it says so until it is answered: once per port)
+        if let Some((playlist_sync::KIND_READY, v)) = presence::open::<Value>(&code, &buf[..n]) {
+            let phone = SocketAddr::new(from.ip(), js::num_or_zero(v.get("port")) as u16);
+            if synced != Some(phone) {
+                synced = Some(phone);
+                later(move |a| {
+                    a.store.set("pulse_phone_ip", phone.ip().to_string());
+                    std::thread::spawn(move || playlist_sync::answer(code, phone));
+                });
+            }
+            continue;
+        }
         if !on {
             continue;
         }
@@ -326,6 +339,9 @@ impl App {
     /// Starts the computer's side (listening for the phone, talking to Discord); not on Android.
     #[cfg(not(target_os = "android"))]
     pub(super) fn start_discord_host(&mut self) {
+        if playlist_sync::is_phone() {
+            return;
+        }
         let mut code = presence::clean_code(self.store.get("pulse_discord_host_code").unwrap_or(""));
         if code.len() != 6 {
             code = presence::new_code();
@@ -475,18 +491,7 @@ impl App {
         }
         let Some(sock) = &self.link.sock else { return };
         let packet = presence::seal(&code, KIND_PLAYING, &np);
-        // to everyone on the Wi-Fi (the computer isn't known yet, or moved): the plain broadcast and
-        // this network's own (some routers pass only one of them); to the address typed in, if any;
-        // and to the computer that answered last
-        let mut to = vec![SocketAddr::from(([255, 255, 255, 255], presence::PORT))];
-        if let Some(ip) = local_ip() {
-            let o = ip.octets();
-            to.push(SocketAddr::from(([o[0], o[1], o[2], 255], presence::PORT)));
-        }
-        if let Ok(ip) = self.store.get("pulse_discord_pc").unwrap_or("").trim().parse::<Ipv4Addr>() {
-            to.push(SocketAddr::from((ip, presence::PORT)));
-        }
-        to.extend(self.link.bridge);
+        let to = self.link_targets();
         let mut sent_any = false;
         let mut error = None;
         for addr in to {
@@ -502,6 +507,23 @@ impl App {
         self.link.sent = Some((np.title.clone(), playing));
         self.link.sent_at = Some(Instant::now());
         self.discord_read_acks(&code);
+    }
+
+    /// Where the other device may be: everyone on the Wi-Fi (it isn't known yet, or moved), by the
+    /// plain broadcast and this network's own (some routers pass only one of them); the computer's
+    /// address typed in on the phone, or the phone's last one on the computer; and who answered last.
+    pub(super) fn link_targets(&self) -> Vec<SocketAddr> {
+        let mut to = vec![SocketAddr::from(([255, 255, 255, 255], presence::PORT))];
+        if let Some(ip) = local_ip() {
+            let o = ip.octets();
+            to.push(SocketAddr::from(([o[0], o[1], o[2], 255], presence::PORT)));
+        }
+        let known = if playlist_sync::is_phone() { "pulse_discord_pc" } else { "pulse_phone_ip" };
+        if let Ok(ip) = self.store.get(known).unwrap_or("").trim().parse::<Ipv4Addr>() {
+            to.push(SocketAddr::from((ip, presence::PORT)));
+        }
+        to.extend(self.link.bridge);
+        to
     }
 
     fn discord_read_acks(&mut self, code: &str) {

@@ -31,6 +31,7 @@ mod eq;
 mod spotify_import;
 mod views;
 mod playlist_edit;
+mod playlist_sync;
 mod add_to_playlist;
 #[cfg(not(target_os = "android"))]
 mod discord_ipc;
@@ -395,6 +396,11 @@ struct App {
     asking: Option<updates::Ask>,
     /// Show on Discord: the link to Pulse on the computer
     link: discord::Link,
+    /// playlist sync (playlist_sync.rs): under way; the computer is looking for the phone; the
+    /// last request from the computer's button
+    syncing: bool,
+    sync_looking: Arc<std::sync::atomic::AtomicBool>,
+    sync_asked_at: f64,
     /// Show on Discord, the computer's side (not on Android)
     #[cfg(not(target_os = "android"))]
     host: Option<discord::HostRef>,
@@ -722,6 +728,9 @@ pub fn run(platform: Platform) -> Result<(), String> {
         update: updates::State::default(),
         asking: None,
         link: discord::Link::default(),
+        syncing: false,
+        sync_looking: Arc::default(),
+        sync_asked_at: 0.0,
         #[cfg(not(target_os = "android"))]
         host: None,
         #[cfg(not(target_os = "android"))]
@@ -736,6 +745,7 @@ pub fn run(platform: Platform) -> Result<(), String> {
         a.load_background();
         #[cfg(not(target_os = "android"))]
         a.start_discord_host();
+        a.listen_for_sync();
     });
     wire(&ui);
     // the scale factor is the phone's only once the window is shown
@@ -3110,6 +3120,7 @@ impl App {
                 // Android onStop / onStart: the app left the screen or came back
                 "background" => self.set_background(true),
                 "foreground" => self.set_background(false),
+                "sync" => self.sync_playlists(),
                 s if s.starts_with("focus:") => journal(&format!("audio {s}")),
                 s => {
                     if let Some(t) = s.strip_prefix("seek:").and_then(|t| t.parse::<f64>().ok()) {
