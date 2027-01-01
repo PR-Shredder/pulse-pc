@@ -1,5 +1,8 @@
 # Pulse
 
+> **Pulse moved.** Android, Windows, Mac and Linux are together in [Pulse](https://github.com/PR-Shredder/Pulse), and new versions
+> come out [there](https://github.com/PR-Shredder/Pulse/releases/latest). This repository stays, so that an older installed Pulse can still find its way.
+
 A music player for Windows, Mac and Linux (and Android): YouTube, YouTube Music and SoundCloud search, your own music files,
 playlists, favorites, synced lyrics, an audio sheet with speed, pitch, EQ presets and a sleep timer,
 themes, background pictures and profiles. It is a native rewrite in Rust of

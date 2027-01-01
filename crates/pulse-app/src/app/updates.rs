@@ -1,19 +1,15 @@
 //! Settings > About > Updates: new versions are published as releases of the app's GitHub
 //! repository. Pulse looks at the latest one (quietly once a day, or on "Check now"), and when it
 //! is newer, downloads its installer and runs it: the APK on Android, Pulse-Setup-<version>.exe
-//! (from the pulse-pc repository) on Windows, the distribution's package or the AppImage on Linux,
-//! Pulse-<version>-mac.dmg (pulse-pc again) on a Mac.
+//! on Windows, the distribution's package or the AppImage on Linux,
+//! Pulse-<version>-mac.dmg on a Mac.
 
 use super::*;
 
 /// Where releases are published; full releases and betas (pre-releases) alike. The repository by its
 /// number: the account can be renamed without cutting off installed apps.
-#[cfg(target_os = "android")]
+/// Every system's files are in the same releases, of the Pulse repository.
 pub const ALL_RELEASES: &str = "https://api.github.com/repositories/1447827089/releases?per_page=20";
-#[cfg(any(windows, target_os = "macos"))]
-pub const ALL_RELEASES: &str = "https://api.github.com/repositories/1474302730/releases?per_page=20";
-#[cfg(target_os = "linux")]
-pub const ALL_RELEASES: &str = "https://api.github.com/repositories/1493009206/releases?per_page=20";
 /// What this build installs: the APK, the Windows installer or a Linux package.
 fn package() -> (&'static str, &'static str) {
     #[cfg(target_os = "android")]
@@ -211,12 +207,7 @@ pub(super) fn why(e: &dyn std::error::Error) -> String {
 }
 
 /// The releases' page, and the file there for a version.
-#[cfg(target_os = "android")]
 const PAGE: &str = "https://github.com/PR-Shredder/Pulse/releases";
-#[cfg(any(windows, target_os = "macos"))]
-const PAGE: &str = "https://github.com/PR-Shredder/pulse-pc/releases";
-#[cfg(target_os = "linux")]
-const PAGE: &str = "https://github.com/PR-Shredder/pulse-linux/releases";
 fn file_of(v: &str) -> String {
     match package().1 {
         ".exe" => format!("Pulse-Setup-{v}.exe"),
